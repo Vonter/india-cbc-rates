@@ -10,7 +10,9 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlparse
 
 import requests
@@ -37,6 +39,8 @@ MEDIA_PAGES = {
     "outdoor": f"{BASE_URL}/media-wise-rate/",
 }
 TABLE_VISUALS = {"table", "tableEx", "matrix", "pivotTable"}
+SORT_DIRECTIONS = {"Ascending": 1, "Descending": 2}
+MAX_QUERY_PAGES = 50
 logger = logging.getLogger(__name__)
 
 
@@ -156,21 +160,81 @@ def query_headers(resource_key: str) -> dict[str, str]:
     }
 
 
-def main_table_query(model: dict) -> dict:
-    candidates = []
+def with_source_aliases(expression: Any, aliases: dict[str, str]) -> Any:
+    if isinstance(expression, list):
+        return [with_source_aliases(item, aliases) for item in expression]
+    if not isinstance(expression, dict):
+        return expression
+    entity = expression.get("SourceRef", {}).get("Entity")
+    if entity is not None:
+        alias = aliases.setdefault(entity, f"t{len(aliases)}")
+        return {**expression, "SourceRef": {"Source": alias}}
+    return {key: with_source_aliases(value, aliases) for key, value in expression.items()}
+
+
+def pbir_semantic_query(visual: dict) -> dict:
+    """Compile a PBIR visual's queryState into a legacy semantic query."""
+    aliases: dict[str, str] = {}
+    selects = {}
+    for role in visual["query"]["queryState"].values():
+        for projection in role.get("projections", []):
+            select = {
+                **with_source_aliases(projection["field"], aliases),
+                "Name": projection["queryRef"],
+            }
+            if projection.get("nativeQueryRef"):
+                select["NativeReferenceName"] = projection["nativeQueryRef"]
+            selects.setdefault(projection["queryRef"], select)
+    order_by = [
+        {
+            "Direction": SORT_DIRECTIONS[sort.get("direction", "Ascending")],
+            "Expression": with_source_aliases(sort["field"], aliases),
+        }
+        for sort in visual["query"].get("sortDefinition", {}).get("sort", [])
+    ]
+    query = {
+        "Version": 2,
+        "From": [
+            {"Name": alias, "Entity": entity, "Type": 0}
+            for entity, alias in aliases.items()
+        ],
+        "Select": list(selects.values()),
+    }
+    if order_by:
+        query["OrderBy"] = order_by
+    return {"Commands": [{"SemanticQueryDataShapeCommand": {"Query": query}}]}
+
+
+def table_visual_queries(model: dict) -> Iterator[dict]:
+    """Yield queries for table visuals in legacy and PBIR report layouts."""
     for section in model["exploration"]["sections"]:
         for visual in section.get("visualContainers", []):
-            if not visual.get("query"):
+            if not visual.get("query") or not visual.get("config"):
                 continue
             config = json.loads(visual["config"])
-            query = json.loads(visual["query"])
-            visual_type = config.get("singleVisual", {}).get("visualType")
-            command = query.get("Commands", [{}])[0].get(
-                "SemanticQueryDataShapeCommand", {}
-            )
-            selects = command.get("Query", {}).get("Select", [])
-            if visual_type in TABLE_VISUALS and selects:
-                candidates.append((len(selects), query))
+            if config.get("singleVisual", {}).get("visualType") in TABLE_VISUALS:
+                yield json.loads(visual["query"])
+
+    content = model["exploration"].get("explorationContent") or {}
+    if not content.get("explorationDocument"):
+        return
+    document = json.loads(content["explorationDocument"])
+    for page in document.get("pages", {}).get("pages", []):
+        for container in page.get("visualContainers", []):
+            visual = container.get("content", {}).get("visual", {})
+            if visual.get("visualType") in TABLE_VISUALS and visual.get("query"):
+                yield pbir_semantic_query(visual)
+
+
+def main_table_query(model: dict) -> dict:
+    candidates = []
+    for query in table_visual_queries(model):
+        command = query.get("Commands", [{}])[0].get(
+            "SemanticQueryDataShapeCommand", {}
+        )
+        selects = command.get("Query", {}).get("Select", [])
+        if selects:
+            candidates.append((len(selects), query))
     if not candidates:
         raise ValueError("No data table found in Power BI report")
 
@@ -227,18 +291,34 @@ def fetch_powerbi_report(
         "cancelQueries": [],
         "modelId": model["models"][0]["id"],
     }
-    response = client.request(
-        "POST",
-        f"{api_url}/public/reports/querydata?synchronous=true",
-        headers={**headers, "Content-Type": "application/json"},
-        json=payload,
-    ).json()
-    if "error" in response or not response.get("results"):
-        raise RuntimeError(f"{medium}: invalid Power BI query response")
-    datasets = response["results"][0]["result"]["data"]["dsr"]["DS"]
-    if any(dataset.get("RT") for dataset in datasets):
-        raise RuntimeError(f"{medium}: Power BI returned a continuation token")
-    save(directory / "query.json", json.dumps(response).encode())
+    window = query["Commands"][0]["SemanticQueryDataShapeCommand"]["Binding"][
+        "DataReduction"
+    ]["Primary"]["Window"]
+    merged = None
+    for page in range(1, MAX_QUERY_PAGES + 1):
+        response = client.request(
+            "POST",
+            f"{api_url}/public/reports/querydata?synchronous=true",
+            headers={**headers, "Content-Type": "application/json"},
+            json=payload,
+        ).json()
+        if "error" in response or not response.get("results"):
+            raise RuntimeError(f"{medium}: invalid Power BI query response")
+        datasets = response["results"][0]["result"]["data"]["dsr"]["DS"]
+        if merged is None:
+            merged = response
+        else:
+            merged["results"][0]["result"]["data"]["dsr"]["DS"].extend(datasets)
+        restart_tokens = next(
+            (dataset.pop("RT") for dataset in datasets if dataset.get("RT")), None
+        )
+        if not restart_tokens:
+            break
+        logger.info("Fetching %s Power BI page %s", medium, page + 1)
+        window["RestartTokens"] = restart_tokens
+    else:
+        raise RuntimeError(f"{medium}: exceeded {MAX_QUERY_PAGES} Power BI pages")
+    save(directory / "query.json", json.dumps(merged).encode())
     logger.info("Saved %s Power BI data", medium)
 
 

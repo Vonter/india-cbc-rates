@@ -90,6 +90,7 @@ MEDIUM_COLUMNS = {
         "rate_band",
         "rate_inr",
         "rate_unit",
+        "status",
     ),
     "community_radio": (
         "medium",
@@ -384,6 +385,7 @@ def parse_fm(rows: list[dict]) -> list[dict]:
             "provider_name": name,
             "provider_code": code,
             "state": clean(row.get("st_name")),
+            "status": clean(row.get("Status")),
         }
         add_rate_rows(output, base, row, bands, "per_10_seconds")
     return output

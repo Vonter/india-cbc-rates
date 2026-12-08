@@ -35,7 +35,7 @@ All zipped archives contain one CSV with the same base filename.
 | `rental_type` | string | Outdoor | Outdoor rental basis/type. |
 | `valid_until` | string | Television, outdoor | CBC contract end date in ISO `YYYY-MM-DD` form where parseable. |
 | `agreement_valid_until` | string | Outdoor | Outdoor sole-rights agreement end date. |
-| `status` | string | Newspaper, television | Newspaper regularity or TV empanelment status. |
+| `status` | string | Newspaper, television, FM radio | Newspaper regularity, TV empanelment status, or FM station operational status. |
 | `circulation` | integer | Newspaper | Newspaper circulation reported under RNI/ABC/CA. |
 | `periodicity` | string | Newspaper | Newspaper publication frequency. |
 | `contact` | string | Newspaper | Newspaper phone/mobile field. |
